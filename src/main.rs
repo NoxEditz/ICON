@@ -1,5 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod core;
+mod web;
 use eframe::egui::{self, Color32, RichText};
 use std::{path::PathBuf, sync::mpsc, thread};
 
@@ -19,25 +20,38 @@ struct App {
     chosen: Option<usize>,
     rx: Option<mpsc::Receiver<Msg>>,
     status: String,
+    online: bool,
 }
 
 impl App {
     /// Search by name, or load one specific match when `game` is given.
     fn search(&mut self, ctx: &egui::Context, game: Option<u64>) {
-        if self.key.trim().is_empty() {
+        if !self.online && self.key.trim().is_empty() {
             self.status = "Paste your SteamGridDB API key first.".into();
             return;
         }
         let (tx, rx) = mpsc::channel();
         let (key, query, ctx) = (self.key.trim().to_owned(), self.query.clone(), ctx.clone());
+        let online = self.online;
         self.rx = Some(rx);
         self.icons.clear();
         self.chosen = None;
-        if game.is_none() { self.games.clear(); }
+        if game.is_none() || online { self.games.clear(); }
         self.status = "Searching…".into();
         thread::spawn(move || {
             let send = |m| { let _ = tx.send(m); ctx.request_repaint(); };
+            let show = |found: core::Res<Option<(core::Icon, image::RgbaImage)>>| {
+                // A broken file should not stop the rest of the list.
+                if let Ok(Some((icon, img))) = found {
+                    let size = [img.width() as usize, img.height() as usize];
+                    send(Msg::Icon(icon, egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw())));
+                }
+            };
             let run = || -> core::Res<()> {
+                if online {
+                    for url in web::search(&query)?.into_iter().take(40) { show(web::fetch(&url)); }
+                    return Ok(());
+                }
                 let id = match game {
                     Some(id) => id,
                     None => {
@@ -47,13 +61,7 @@ impl App {
                         first
                     }
                 };
-                for url in core::icon_urls(&key, id)?.into_iter().take(40) {
-                    // A broken file should not stop the rest of the list.
-                    if let Ok(Some((icon, img))) = core::fetch(&url) {
-                        let size = [img.width() as usize, img.height() as usize];
-                        send(Msg::Icon(icon, egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw())));
-                    }
-                }
+                for url in core::icon_urls(&key, id)?.into_iter().take(40) { show(core::fetch(&url)); }
                 Ok(())
             };
             match run() { Ok(()) => send(Msg::Done), Err(e) => send(Msg::Error(e.to_string())) }
@@ -70,7 +78,7 @@ impl App {
                     self.icons.push((icon, tex));
                 }
                 Msg::Done => self.status = if self.icons.is_empty() {
-                    "No transparent .ico files for this match. Try another one.".into()
+                    "No transparent icons found. Try another name or source.".into()
                 } else { "Pick an icon.".into() },
                 Msg::Error(e) => self.status = e,
             }
@@ -109,6 +117,12 @@ impl eframe::App for App {
                 let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if ui.button("Search").clicked() || enter { self.search(ctx, None); }
             });
+            let before = self.online;
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut self.online, false, "SteamGridDB");
+                ui.radio_value(&mut self.online, true, "Web");
+            });
+            if before != self.online { self.search(ctx, None); }
             let mut pick = None;
             ui.horizontal_wrapped(|ui| {
                 for (id, name) in self.games.iter().take(5) {
