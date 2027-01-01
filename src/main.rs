@@ -49,7 +49,14 @@ impl App {
             };
             let run = || -> core::Res<()> {
                 if online {
-                    for url in web::search(&query)?.into_iter().take(40) { show(web::fetch(&url)); }
+                    // Download eight at a time so results appear quickly.
+                    for batch in web::search(&query)?.chunks(8).take(5) {
+                        let found: Vec<_> = thread::scope(|s| {
+                            let jobs: Vec<_> = batch.iter().map(|url| s.spawn(move || web::fetch(url).ok().flatten())).collect();
+                            jobs.into_iter().filter_map(|j| j.join().ok().flatten()).collect()
+                        });
+                        for icon in found { show(Ok(Some(icon))); }
+                    }
                     return Ok(());
                 }
                 let id = match game {
@@ -66,6 +73,19 @@ impl App {
             };
             match run() { Ok(()) => send(Msg::Done), Err(e) => send(Msg::Error(e.to_string())) }
         });
+    }
+
+    fn own_image(&mut self) {
+        let Some(folder) = &self.folder else { return };
+        let Some(file) = rfd::FileDialog::new().add_filter("PNG or ICO", &["png", "ico"]).pick_file() else { return };
+        self.status = match std::fs::read(file).ok().map(|data| web::convert(&data)) {
+            Some(Ok(Some((icon, _)))) => match core::apply(folder, &icon) {
+                Ok(()) => "Icon applied. Explorer may take a moment to show it.".into(),
+                Err(e) => format!("Could not apply the icon: {e}"),
+            },
+            Some(Ok(None)) => "That image has no transparency. Choose another one.".into(),
+            _ => "Could not read that image.".into(),
+        };
     }
 
     fn receive(&mut self, ctx: &egui::Context) {
@@ -116,6 +136,7 @@ impl eframe::App for App {
                 let edit = ui.text_edit_singleline(&mut self.query);
                 let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if ui.button("Search").clicked() || enter { self.search(ctx, None); }
+                if ui.button("Use my own image").clicked() { self.own_image(); }
             });
             let before = self.online;
             ui.horizontal(|ui| {
@@ -130,7 +151,10 @@ impl eframe::App for App {
                 }
             });
             if pick.is_some() { self.search(ctx, pick); }
-            ui.label(&self.status);
+            ui.horizontal(|ui| {
+                if self.status.ends_with('…') { ui.spinner(); }
+                ui.label(&self.status);
+            });
             egui::ScrollArea::vertical().max_height(ui.available_height() - 60.0).show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     for (i, (_, tex)) in self.icons.iter().enumerate() {
